@@ -1,0 +1,53 @@
+# RadLoc — headless replication demo (CPU only, no ROS).
+#
+# The upstream images (docker/Dockerfile.ros2, docker/Dockerfile.ros1) carry the
+# full SLAM stack (ROS, PCL, GTSAM built from source). This image carries only
+# what the paper's place-recognition result needs: the header-only C++ core
+# (OpenCV) with its tests and tools, and the Python package `radloc`.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t radloc:demo .
+#
+# Data: the Boreas sequence boreas-2021-01-19-15-08 (public on AWS, no login),
+# polar radar scans + applanix/radar_poses.csv, about 1.3 GB:
+#   python3 docker/demo/fetch_boreas.py <data>         # -> <data>/boreas-2021-01-19-15-08
+#
+# Run (unit tests, then Recall@1 at 10 m / 20 m against Table II of the paper,
+# then phase-correlation registration of the retrieved loops; prints
+# "[demo] RESULT: PASS|FAIL"):
+#   docker run --rm \
+#     -v <data>/boreas-2021-01-19-15-08:/data/boreas-2021-01-19-15-08:ro radloc:demo
+#
+# Without data only the unit tests run.
+# Options: -e RADLOC_EXCLUDE=100 (recent scans not searched), -e RADLOC_TOL=0.05
+# (allowed |R@1 - paper|), -e RADLOC_EVERY=1 (scan subsampling), -e RADLOC_OUT=<dir>.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake libopencv-dev \
+        python3 python3-pip python3-numpy python3-scipy python3-opencv python3-pytest \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /radloc
+COPY cpp /radloc/cpp
+COPY python /radloc/python
+COPY pyproject.toml README.md /radloc/
+COPY docker/demo /radloc/docker/demo
+
+# OpenCV, NumPy and SciPy come from apt; pip only installs the package itself.
+# Ubuntu 22.04's pip 22.0 builds it as "UNKNOWN" (no PEP 621 metadata), so pip is
+# upgraded first, as in docker/Dockerfile.ros2.
+RUN python3 -m pip install --no-cache-dir -U "pip>=23" && \
+    python3 -m pip install --no-cache-dir --no-deps /radloc && \
+    python3 -c "import radloc; print('radloc', radloc.__version__)" && \
+    cmake -S /radloc/cpp -B /radloc/cpp/build -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build /radloc/cpp/build -j3 && \
+    g++ -O2 -std=c++17 -I/radloc/cpp/include -I/usr/include/opencv4 \
+        /radloc/docker/demo/register_pairs.cpp -o /usr/local/bin/radloc_register_pairs \
+        -lopencv_core -lopencv_imgproc -lopencv_imgcodecs && \
+    useradd -m -u 1000 radloc && chown -R radloc:radloc /radloc/cpp/build
+
+ENV RADLOC_CORE_BUILD=/radloc/cpp/build
+USER radloc
+CMD ["bash", "/radloc/docker/demo/run_demo.sh"]
